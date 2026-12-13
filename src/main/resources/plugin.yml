@@ -1,7 +1,7 @@
 name: DailyQ
 version: '${project.version}'
 main: org.xpfarm.dailyq.DailyQPlugin
-api-version: '26.1'
+api-version: '26.3'
 author: Carmelo Santana
 website: https://xpfarm.org
 description: Daily quests, login-streak rewards, and a claim mailbox — the first slice of the xpfarm questing system

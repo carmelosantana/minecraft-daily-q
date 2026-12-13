@@ -216,4 +216,55 @@ final class ConfigParserTest {
                 assertThrows(ConfigException.class, () -> ConfigParser.parse(sectionOf(broken)));
         assertTrue(e.getMessage().contains("stretch"), "message should name the missing tier: " + e.getMessage());
     }
+
+    // --- storage.db-file containment ------------------------------------------------------
+
+    @Test
+    void aRelativeDbFileResolvesInsideTheDataFolder(@org.junit.jupiter.api.io.TempDir Path dataFolder) {
+        List<String> warnings = new java.util.ArrayList<>();
+
+        Path resolved = ConfigParser.resolveDbFile(dataFolder, "data/daily.db", warnings::add);
+
+        assertEquals(dataFolder.toAbsolutePath().normalize().resolve("data/daily.db"), resolved);
+        assertTrue(warnings.isEmpty(), "no warning expected: " + warnings);
+    }
+
+    @Test
+    void anAbsoluteDbFileIsRefusedWithAWarningAndTheDefaultIsUsed(@org.junit.jupiter.api.io.TempDir Path dataFolder) {
+        List<String> warnings = new java.util.ArrayList<>();
+
+        Path resolved = ConfigParser.resolveDbFile(dataFolder, "/etc/passwd", warnings::add);
+
+        assertEquals(dataFolder.toAbsolutePath().normalize().resolve(ConfigParser.DEFAULT_DB_FILE), resolved);
+        assertEquals(1, warnings.size());
+        assertTrue(warnings.get(0).contains("relative"), warnings.get(0));
+    }
+
+    @Test
+    void aDotDotThatEscapesTheDataFolderIsRefused(@org.junit.jupiter.api.io.TempDir Path dataFolder) {
+        List<String> warnings = new java.util.ArrayList<>();
+
+        Path resolved = ConfigParser.resolveDbFile(dataFolder, "../../other-plugin/stolen.db", warnings::add);
+
+        assertEquals(dataFolder.toAbsolutePath().normalize().resolve(ConfigParser.DEFAULT_DB_FILE), resolved);
+        assertEquals(1, warnings.size());
+        assertTrue(warnings.get(0).contains("outside"), warnings.get(0));
+    }
+
+    @Test
+    void aDotDotThatStaysInsideIsAllowed(@org.junit.jupiter.api.io.TempDir Path dataFolder) {
+        List<String> warnings = new java.util.ArrayList<>();
+
+        Path resolved = ConfigParser.resolveDbFile(dataFolder, "sub/../daily-q.db", warnings::add);
+
+        assertEquals(dataFolder.toAbsolutePath().normalize().resolve("daily-q.db"), resolved);
+        assertTrue(warnings.isEmpty());
+    }
+
+    @Test
+    void progressFlushTicksDefaultsWhenAbsentAndIsRangeChecked() throws Exception {
+        assertEquals(ConfigParser.DEFAULT_PROGRESS_FLUSH_TICKS, ConfigParser.parse(sectionOf(VALID_YAML)).storage().progressFlushTicks());
+        String bad = VALID_YAML.replace("busy-timeout-ms: 5000", "busy-timeout-ms: 5000\n  progress-flush-ticks: 0");
+        assertThrows(ConfigException.class, () -> ConfigParser.parse(sectionOf(bad)));
+    }
 }

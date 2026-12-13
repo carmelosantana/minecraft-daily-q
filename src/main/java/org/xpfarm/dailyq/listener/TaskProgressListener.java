@@ -10,10 +10,11 @@
 package org.xpfarm.dailyq.listener;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
 import org.bukkit.Bukkit;
 import org.bukkit.block.Block;
 import org.bukkit.block.data.Ageable;
@@ -28,15 +29,22 @@ import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.event.entity.EntityDeathEvent;
 import org.bukkit.event.inventory.CraftItemEvent;
 import org.bukkit.event.inventory.InventoryClickEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.MerchantInventory;
 import org.bukkit.plugin.Plugin;
+import org.bukkit.scheduler.BukkitTask;
 import org.xpfarm.dailyq.event.DailyTaskCompletedEvent;
-import org.xpfarm.dailyq.mailbox.MailboxService;
 import org.xpfarm.dailyq.reward.ItemReward;
 import org.xpfarm.dailyq.reward.ItemSpec;
+import org.xpfarm.dailyq.reward.RewardCodec;
+import org.xpfarm.dailyq.storage.CompletionRule;
+import org.xpfarm.dailyq.storage.DatabaseExecutor;
+import org.xpfarm.dailyq.storage.ProgressIncrement;
+import org.xpfarm.dailyq.storage.ProgressKey;
 import org.xpfarm.dailyq.storage.TaskProgressDao;
 import org.xpfarm.dailyq.task.DailyRotation;
+import org.xpfarm.dailyq.task.ProgressBuffer;
 import org.xpfarm.dailyq.task.ProgressEvaluator;
 import org.xpfarm.dailyq.task.ProgressSignal;
 import org.xpfarm.dailyq.task.TaskArchetype;
@@ -48,11 +56,12 @@ import org.xpfarm.dailyq.time.DayClock;
  *
  * <p>This listener owns only the thin event → {@link ProgressSignal} mapping; the archetype/target
  * matching itself lives in the pure, unit-tested {@link ProgressEvaluator}. For each of today's
- * {@link DailyRotation#forDay} tasks it computes how much the event contributes, persists the
- * increment through {@link TaskProgressDao}, fires {@link DailyTaskCompletedEvent} and grants that
- * task's own {@link TaskDefinition#reward()} the first time it crosses its count, and — once every
- * one of the day's tasks is complete for that player — grants the configured completion bonus to
- * the mailbox exactly once.
+ * {@link DailyRotation#forDay} tasks it computes how much the event contributes and adds it to a
+ * {@link ProgressBuffer}. A periodic flush (every {@code storage.progress-flush-ticks}, plus on quit,
+ * reload, and disable) writes the coalesced increments in one transaction that also grants each
+ * task's own {@link TaskDefinition#reward()} the first time it crosses its count and — once every
+ * one of the day's tasks is complete for that player — the completion bonus, exactly once; then
+ * {@link DailyTaskCompletedEvent} fires for each crossing.
  *
  * <p><b>KILL category resolution.</b> A killed entity is turned into two candidate targets: its
  * specific {@code EntityType} name (e.g. {@code ZOMBIE}) and its mob category ({@code HOSTILE} if it
@@ -62,11 +71,8 @@ import org.xpfarm.dailyq.time.DayClock;
  * string, so at most one candidate matches it).
  *
  * <p><b>Completion-bonus double-grant guard.</b> Completion is recorded in a synthetic
- * {@code task_progress} row keyed by {@link #COMPLETION_MARKER} — a task id that no configured task
- * ever uses and that {@link DailyRotation} never selects. The grant fires only when
- * {@link TaskProgressDao#increment} bumps that marker from 0 to 1; because every DAO write runs on
- * the single DB writer thread, that transition is observed exactly once even if two events complete
- * the set concurrently.
+ * {@code task_progress} row keyed by {@link TaskProgressDao#COMPLETION_MARKER}; the bonus is granted
+ * only in the transaction that bumps that marker from 0 to 1 (see {@link TaskProgressDao#applyBatch}).
  *
  * <p>Every DAO future completes on the DB thread, so each Bukkit touch (firing the event) is
  * marshalled back to the main thread via the scheduler.
@@ -76,29 +82,27 @@ public final class TaskProgressListener implements Listener {
     /** Result slot index of a villager/merchant trade inventory. */
     private static final int MERCHANT_RESULT_SLOT = 2;
 
-    /**
-     * Synthetic {@code task_progress.task_id} used only to record that a player has already been
-     * granted a given day's completion bonus. Chosen so it can never collide with a configured task
-     * id (which are lowercase identifiers) and is never returned by {@link DailyRotation#forDay}.
-     */
-    private static final String COMPLETION_MARKER = "__completion_bonus__";
-
     private final Plugin plugin;
     private final DailyRotation rotation;
     private final TaskProgressDao progressDao;
-    private final MailboxService mailbox;
+    private final DatabaseExecutor executor;
+    private final ProgressBuffer buffer;
     private final DayClock dayClock;
     private final List<ItemSpec> completionBonus;
+    private final long flushTicks;
+    private BukkitTask flushTask;
 
     public TaskProgressListener(
-            Plugin plugin, DailyRotation rotation, TaskProgressDao progressDao, MailboxService mailbox,
-            DayClock dayClock, List<ItemSpec> completionBonus) {
+            Plugin plugin, DailyRotation rotation, TaskProgressDao progressDao, DatabaseExecutor executor,
+            ProgressBuffer buffer, DayClock dayClock, List<ItemSpec> completionBonus, int flushTicks) {
         this.plugin = Objects.requireNonNull(plugin, "plugin");
         this.rotation = Objects.requireNonNull(rotation, "rotation");
         this.progressDao = Objects.requireNonNull(progressDao, "progressDao");
-        this.mailbox = Objects.requireNonNull(mailbox, "mailbox");
+        this.executor = Objects.requireNonNull(executor, "executor");
+        this.buffer = Objects.requireNonNull(buffer, "buffer");
         this.dayClock = Objects.requireNonNull(dayClock, "dayClock");
         this.completionBonus = List.copyOf(Objects.requireNonNull(completionBonus, "completionBonus"));
+        this.flushTicks = Math.max(1, flushTicks);
     }
 
     // --- Event → signal mapping ------------------------------------------------------------
@@ -183,90 +187,115 @@ public final class TaskProgressListener implements Listener {
     // --- Progress application --------------------------------------------------------------
 
     /**
-     * Applies {@code signals} to every one of today's tasks, persisting any increment, firing a
-     * completion event on the first crossing, and checking for the day's completion bonus once all
-     * increments settle.
+     * Buffers {@code signals}' contribution to each of today's tasks. Nothing touches the database
+     * here: the {@link ProgressBuffer} coalesces increments until the next {@link #flushTick}, the
+     * player's quit, or {@link #shutdown}.
      */
     private void apply(Player player, List<ProgressSignal> signals) {
         UUID id = player.getUniqueId();
         long day = dayClock.today();
-        List<TaskDefinition> today = rotation.forDay(day);
-
-        List<CompletableFuture<Void>> pending = new ArrayList<>();
-        for (TaskDefinition def : today) {
+        for (TaskDefinition def : rotation.forDay(day)) {
             int delta = 0;
             for (ProgressSignal signal : signals) {
                 delta += ProgressEvaluator.increment(def, signal);
             }
-            if (delta <= 0) {
-                continue;
+            if (delta > 0) {
+                buffer.add(new ProgressKey(day, def.id(), id), delta);
             }
-            int applied = delta;
-            CompletableFuture<Void> future = progressDao.increment(day, def.id(), id, applied)
-                    .thenAccept(newCount -> {
-                        int previous = newCount - applied;
-                        if (previous < def.count() && newCount >= def.count()) {
-                            // Exactly-once: TaskProgressDao.increment is atomic and DatabaseExecutor
-                            // serializes all DB writes on one thread, so exactly one increment ever
-                            // observes this threshold crossing. Reuse that single condition for both
-                            // the event fire and the per-task reward grant below, rather than
-                            // re-evaluating it separately.
-                            runMain(() -> Bukkit.getPluginManager()
-                                    .callEvent(new DailyTaskCompletedEvent(id, def.id())));
-                            mailbox.grant(id, def.reward(), day);
-                        }
-                    });
-            pending.add(future);
         }
+    }
 
-        if (pending.isEmpty()) {
-            return;
+    /** Starts the periodic flush. Called once after registration. */
+    public void start() {
+        if (flushTask == null) {
+            flushTask = Bukkit.getScheduler().runTaskTimer(plugin, this::flushTick, flushTicks, flushTicks);
         }
-        CompletableFuture.allOf(pending.toArray(new CompletableFuture[0]))
-                .thenRun(() -> checkCompletionBonus(id, day, today))
-                .exceptionally(ex -> {
-                    plugin.getLogger().warning("DailyQ: failed to apply task progress for " + id + ": " + ex);
-                    return null;
-                });
     }
 
     /**
-     * If every one of today's tasks is complete for {@code player}, grants the completion bonus to
-     * the mailbox — exactly once, guarded by the {@link #COMPLETION_MARKER} row.
+     * Stops the periodic flush and queues everything still buffered. Called on reload (before the
+     * replacement listener starts) and on disable (before the database executor drains), so no
+     * buffered progress is lost.
      */
-    private void checkCompletionBonus(UUID player, long day, List<TaskDefinition> today) {
-        if (today.isEmpty() || completionBonus.isEmpty()) {
+    public void shutdown() {
+        if (flushTask != null) {
+            flushTask.cancel();
+            flushTask = null;
+        }
+        flush(buffer.drainAll());
+    }
+
+    @EventHandler
+    public void onQuit(PlayerQuitEvent event) {
+        flush(buffer.drain(event.getPlayer().getUniqueId()));
+    }
+
+    /**
+     * Periodic flush. Does nothing when nothing is buffered, and defers (keeping the buffer, which
+     * keeps coalescing) while the database queue is more than half full.
+     */
+    void flushTick() {
+        if (buffer.isEmpty()) {
             return;
         }
-        List<CompletableFuture<Integer>> counts = new ArrayList<>(today.size());
-        for (TaskDefinition def : today) {
-            counts.add(progressDao.get(day, def.id(), player));
+        if (executor.queuedTasks() > DatabaseExecutor.DEFAULT_QUEUE_CAPACITY / 2) {
+            return;
         }
-        CompletableFuture.allOf(counts.toArray(new CompletableFuture[0]))
-                .thenRun(() -> {
-                    for (int i = 0; i < today.size(); i++) {
-                        if (counts.get(i).join() < today.get(i).count()) {
-                            return;
-                        }
+        flush(buffer.drainAll());
+    }
+
+    /**
+     * Applies a drained batch in one transaction ({@link TaskProgressDao#applyBatch}), which also
+     * grants per-task rewards and the completion bonus atomically with the crossing that earns
+     * them. If the batch cannot be applied (queue full, write rolled back) it goes back into the
+     * buffer for the next flush.
+     */
+    private void flush(Map<ProgressKey, Integer> batch) {
+        if (batch.isEmpty()) {
+            return;
+        }
+        Map<Long, List<TaskDefinition>> setsByDay = new HashMap<>();
+        List<ProgressIncrement> increments = new ArrayList<>(batch.size());
+        for (Map.Entry<ProgressKey, Integer> entry : batch.entrySet()) {
+            ProgressKey key = entry.getKey();
+            List<TaskDefinition> set = setsByDay.computeIfAbsent(key.day(), rotation::forDay);
+            TaskDefinition def = null;
+            for (TaskDefinition candidate : set) {
+                if (candidate.id().equals(key.taskId())) {
+                    def = candidate;
+                    break;
+                }
+            }
+            int target = def == null ? Integer.MAX_VALUE : def.count();
+            String reward = def == null ? null : RewardCodec.encode(def.reward());
+            increments.add(new ProgressIncrement(key, entry.getValue(), target, reward));
+        }
+        Map<Long, CompletionRule> rules = new HashMap<>();
+        if (!completionBonus.isEmpty()) {
+            String bonus = RewardCodec.encode(ItemReward.of(completionBonus));
+            setsByDay.forEach((day, set) -> {
+                if (!set.isEmpty()) {
+                    Map<String, Integer> targets = new HashMap<>();
+                    for (TaskDefinition def : set) {
+                        targets.put(def.id(), def.count());
                     }
-                    // All complete: claim the one-time marker. Only the 0→1 transition grants.
-                    progressDao.increment(day, COMPLETION_MARKER, player, 1)
-                            .thenAccept(marker -> {
-                                if (marker == 1) {
-                                    mailbox.grant(player, ItemReward.of(completionBonus), day);
-                                }
-                            })
-                            .exceptionally(ex -> {
-                                plugin.getLogger()
-                                        .warning("DailyQ: failed to grant completion bonus for " + player + ": " + ex);
-                                return null;
-                            });
-                })
-                .exceptionally(ex -> {
-                    plugin.getLogger()
-                            .warning("DailyQ: failed to check completion bonus for " + player + ": " + ex);
-                    return null;
-                });
+                    rules.put(day, new CompletionRule(targets, bonus));
+                }
+            });
+        }
+
+        progressDao.applyBatch(increments, rules).whenComplete((crossed, ex) -> {
+            if (ex != null) {
+                buffer.restore(batch);
+                plugin.getLogger().warning("DailyQ: could not save task progress (" + batch.size()
+                        + " entries kept for the next flush): " + ex);
+                return;
+            }
+            for (ProgressKey key : crossed) {
+                runMain(() -> Bukkit.getPluginManager()
+                        .callEvent(new DailyTaskCompletedEvent(key.player(), key.taskId())));
+            }
+        });
     }
 
     // --- Classification helpers ------------------------------------------------------------

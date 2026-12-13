@@ -15,6 +15,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
@@ -123,5 +124,71 @@ final class PersistenceTest {
         List<MailboxRow> unclaimed = mailboxDao.listUnclaimed(player).get(AWAIT_SECONDS, TimeUnit.SECONDS);
 
         assertTrue(unclaimed.isEmpty());
+    }
+
+    // --- Streak award race ------------------------------------------------------------------
+
+    /** Two joins deciding from the same snapshot of an existing row grant exactly once. */
+    @Test
+    void awardIfUnchangedGrantsOnceWhenTwoJoinsRaceOnTheSameSnapshot() throws Exception {
+        UUID player = UUID.randomUUID();
+        PlayerState yesterday = new PlayerState(player, 3, 99L, false, 99L);
+        playerStateDao.put(yesterday).get(AWAIT_SECONDS, TimeUnit.SECONDS);
+        PlayerState today = new PlayerState(player, 4, 100L, false, 100L);
+
+        boolean first = playerStateDao.awardIfUnchanged(yesterday, today, List.of("a"), 100L)
+                .get(AWAIT_SECONDS, TimeUnit.SECONDS);
+        boolean second = playerStateDao.awardIfUnchanged(yesterday, today, List.of("a"), 100L)
+                .get(AWAIT_SECONDS, TimeUnit.SECONDS);
+
+        assertTrue(first);
+        assertFalse(second);
+        assertEquals(1, mailboxDao.listUnclaimed(player).get(AWAIT_SECONDS, TimeUnit.SECONDS).size());
+        assertEquals(today, playerStateDao.get(player).get(AWAIT_SECONDS, TimeUnit.SECONDS));
+    }
+
+    /** Same race for a first-ever join, where the snapshot is a missing row. */
+    @Test
+    void awardIfUnchangedGrantsOnceForAFirstJoinRace() throws Exception {
+        UUID player = UUID.randomUUID();
+        PlayerState none = PlayerState.zeroed(player);
+        PlayerState today = new PlayerState(player, 1, 100L, false, 100L);
+
+        boolean first = playerStateDao.awardIfUnchanged(none, today, List.of("a", "b"), 100L)
+                .get(AWAIT_SECONDS, TimeUnit.SECONDS);
+        boolean second = playerStateDao.awardIfUnchanged(none, today, List.of("a", "b"), 100L)
+                .get(AWAIT_SECONDS, TimeUnit.SECONDS);
+
+        assertTrue(first);
+        assertFalse(second);
+        assertEquals(2, mailboxDao.listUnclaimed(player).get(AWAIT_SECONDS, TimeUnit.SECONDS).size());
+    }
+
+    // --- Coalesced progress batch -----------------------------------------------------------
+
+    @Test
+    void applyBatchGrantsTaskRewardAndCompletionBonusExactlyOnce() throws Exception {
+        UUID player = UUID.randomUUID();
+        ProgressKey a = new ProgressKey(100L, "a", player);
+        ProgressKey b = new ProgressKey(100L, "b", player);
+        Map<Long, CompletionRule> rules = Map.of(100L, new CompletionRule(Map.of("a", 3, "b", 1), "bonus"));
+
+        List<ProgressKey> crossed1 = taskProgressDao.applyBatch(
+                List.of(new ProgressIncrement(a, 2, 3, "ra")), rules).get(AWAIT_SECONDS, TimeUnit.SECONDS);
+        assertTrue(crossed1.isEmpty());
+
+        List<ProgressKey> crossed2 = taskProgressDao.applyBatch(
+                List.of(new ProgressIncrement(a, 5, 3, "ra"), new ProgressIncrement(b, 1, 1, "rb")), rules)
+                .get(AWAIT_SECONDS, TimeUnit.SECONDS);
+        assertEquals(List.of(a, b), crossed2);
+        assertEquals(7, taskProgressDao.get(100L, "a", player).get(AWAIT_SECONDS, TimeUnit.SECONDS));
+
+        // Further progress past the target crosses nothing and grants nothing more.
+        taskProgressDao.applyBatch(List.of(new ProgressIncrement(b, 4, 1, "rb")), rules)
+                .get(AWAIT_SECONDS, TimeUnit.SECONDS);
+
+        List<String> rewards = mailboxDao.listUnclaimed(player).get(AWAIT_SECONDS, TimeUnit.SECONDS)
+                .stream().map(MailboxRow::reward).sorted().toList();
+        assertEquals(List.of("bonus", "ra", "rb"), rewards);
     }
 }

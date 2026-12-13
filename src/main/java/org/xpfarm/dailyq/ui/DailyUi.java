@@ -18,7 +18,8 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
-import java.util.function.Function;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.function.IntConsumer;
 import java.util.stream.Collectors;
 import net.kyori.adventure.text.Component;
@@ -30,6 +31,7 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryCloseEvent;
+import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.ItemStack;
@@ -40,8 +42,10 @@ import org.xpfarm.dailyq.mailbox.MailboxService;
 import org.xpfarm.dailyq.mailbox.PendingReward;
 import org.xpfarm.dailyq.storage.PlayerState;
 import org.xpfarm.dailyq.storage.PlayerStateDao;
+import org.xpfarm.dailyq.storage.ProgressKey;
 import org.xpfarm.dailyq.storage.TaskProgressDao;
 import org.xpfarm.dailyq.task.DailyRotation;
+import org.xpfarm.dailyq.task.ProgressBuffer;
 import org.xpfarm.dailyq.task.TaskDefinition;
 import org.xpfarm.dailyq.time.DayClock;
 
@@ -72,11 +76,12 @@ public final class DailyUi implements Listener {
     private final TaskProgressDao progressDao;
     private final PlayerStateDao stateDao;
     private final DayClock dayClock;
+    private final ProgressBuffer progressBuffer;
     private final Map<UUID, OpenScreen> openScreens = new HashMap<>();
 
     public DailyUi(
             Plugin plugin, Optional<FloodgateBridge> bridge, MailboxService mailbox, DailyRotation rotation,
-            TaskProgressDao progressDao, PlayerStateDao stateDao, DayClock dayClock) {
+            TaskProgressDao progressDao, PlayerStateDao stateDao, DayClock dayClock, ProgressBuffer progressBuffer) {
         this.plugin = Objects.requireNonNull(plugin, "plugin");
         this.bridge = Objects.requireNonNull(bridge, "bridge");
         this.mailbox = Objects.requireNonNull(mailbox, "mailbox");
@@ -84,6 +89,7 @@ public final class DailyUi implements Listener {
         this.progressDao = Objects.requireNonNull(progressDao, "progressDao");
         this.stateDao = Objects.requireNonNull(stateDao, "stateDao");
         this.dayClock = Objects.requireNonNull(dayClock, "dayClock");
+        this.progressBuffer = Objects.requireNonNull(progressBuffer, "progressBuffer");
     }
 
     /** Opens the top-level DailyQ menu: navigation to Tasks, Streak, and Mailbox. */
@@ -125,7 +131,10 @@ public final class DailyUi implements Listener {
                 .thenRun(() -> {
                     List<String> lines = new ArrayList<>(today.size());
                     for (int i = 0; i < today.size(); i++) {
-                        lines.add(taskLine(today.get(i), counts.get(i).join()));
+                        // Stored count plus whatever is still buffered for the next flush.
+                        int shown = counts.get(i).join()
+                                + progressBuffer.pending(new ProgressKey(day, today.get(i).id(), id));
+                        lines.add(taskLine(today.get(i), shown));
                     }
                     if (lines.isEmpty()) {
                         lines = List.of("No tasks configured for today.");
@@ -184,59 +193,19 @@ public final class DailyUi implements Listener {
 
     /**
      * Claims every deliverable pending reward, depositing item stacks straight into the player's
-     * inventory and leaving anything that doesn't fit pending for a later claim — see {@link
-     * MailboxService#claim} for the partial-fit contract.
+     * inventory and leaving anything that doesn't fit pending for a later claim. The deposit runs
+     * on the main thread with a known outcome; rows are reserved for the duration of the claim and
+     * settled from that outcome -- see {@link MailboxService#claim}.
      */
     private void claimMailbox(Player player) {
         UUID id = player.getUniqueId();
-        Function<List<ItemStack>, List<ItemStack>> deposit = stacks -> {
-            // MailboxService.claim composes this closure over CompletableFutures backed by
-            // DatabaseExecutor, so it runs on the DB thread, never the main thread. Bukkit
-            // inventory access off the main thread is unsafe, so the actual addItem call is
-            // marshalled onto the main thread via the scheduler and awaited with a bounded
-            // timeout. Any failure to deliver (server stopping, timeout, interruption) is
-            // treated as a full miss: the entire input is returned as leftovers so the reward
-            // stays pending in the mailbox rather than being marked claimed without delivery.
-            ItemStack[] array = stacks.toArray(new ItemStack[0]);
+        Executor mainThread = task -> {
             if (!plugin.isEnabled()) {
-                plugin.getLogger()
-                        .warning("DailyUi: mailbox deposit for " + id + " skipped; plugin is disabled");
-                return stacks;
+                throw new RejectedExecutionException("DailyQ is disabled");
             }
-            java.util.concurrent.Future<List<ItemStack>> future = Bukkit.getScheduler()
-                    .callSyncMethod(plugin, () -> new ArrayList<>(player.getInventory().addItem(array).values()));
-            try {
-                return future.get(5, java.util.concurrent.TimeUnit.SECONDS);
-            } catch (java.util.concurrent.TimeoutException e) {
-                // Cancel the queued sync task before giving up: if it is still queued (the common
-                // case for a merely stalled main thread) this stops it from ever running, so it
-                // cannot later addItem into the inventory while this row is returned as pending —
-                // which would deliver the reward now AND again on the next claim. If the task has
-                // already started running by the time cancel(true) is requested, Bukkit's
-                // scheduler cannot interrupt it mid-execution; it will still complete and deliver
-                // the items once. That residual race (task started in the same tick as the
-                // timeout) is far narrower than the pre-fix window, where the task ran and
-                // delivered on any later tick with certainty.
-                future.cancel(true);
-                plugin.getLogger()
-                        .warning("DailyUi: mailbox deposit for " + id + " timed out waiting on main thread");
-                return stacks;
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                // Same reasoning as the timeout path: cancel so a still-queued task cannot run
-                // and deliver items after this reward is reported as pending.
-                future.cancel(true);
-                plugin.getLogger()
-                        .warning("DailyUi: mailbox deposit for " + id + " interrupted while waiting on main thread");
-                return stacks;
-            } catch (java.util.concurrent.ExecutionException e) {
-                plugin.getLogger()
-                        .warning("DailyUi: mailbox deposit for " + id + " failed on main thread: " + e.getCause());
-                return stacks;
-            }
+            Bukkit.getScheduler().runTask(plugin, task);
         };
-
-        mailbox.claim(id, deposit)
+        mailbox.claim(id, stacks -> depositWhole(player, stacks), mainThread)
                 .whenComplete((result, ex) -> runSync(player, () -> {
                     if (ex != null) {
                         plugin.getLogger().warning("DailyUi: mailbox claim failed for " + id + ": " + ex);
@@ -248,6 +217,47 @@ public final class DailyUi implements Listener {
                             NamedTextColor.GREEN));
                     openMailbox(player);
                 }));
+    }
+
+    /**
+     * Main thread only. Gives the player all of {@code stacks} and returns an empty list, or gives
+     * nothing and returns {@code stacks} -- never a partial delivery that would leave the row
+     * pending with some of its items already handed out. Fit is checked first against a scratch
+     * copy of the player's storage slots.
+     */
+    private List<ItemStack> depositWhole(Player player, List<ItemStack> stacks) {
+        if (stacks.isEmpty()) {
+            return List.of();
+        }
+        if (!player.isOnline()) {
+            return stacks;
+        }
+        ItemStack[] storage = player.getInventory().getStorageContents();
+        Inventory scratch = Bukkit.createInventory(null, ((storage.length + 8) / 9) * 9);
+        ItemStack[] copy = new ItemStack[scratch.getSize()];
+        for (int i = 0; i < storage.length; i++) {
+            copy[i] = storage[i] == null ? null : storage[i].clone();
+        }
+        scratch.setContents(copy);
+        if (!scratch.addItem(cloneAll(stacks)).isEmpty()) {
+            return stacks;
+        }
+        Map<Integer, ItemStack> leftovers = player.getInventory().addItem(cloneAll(stacks));
+        // The scratch check said everything fits, so this is empty in practice. If it is not (a
+        // slot the scratch copy did not model), the remainder is dropped at the player's feet:
+        // the reward was delivered, and reporting it pending would hand it out a second time.
+        for (ItemStack rest : leftovers.values()) {
+            player.getWorld().dropItemNaturally(player.getLocation(), rest);
+        }
+        return List.of();
+    }
+
+    private static ItemStack[] cloneAll(List<ItemStack> stacks) {
+        ItemStack[] out = new ItemStack[stacks.size()];
+        for (int i = 0; i < out.length; i++) {
+            out[i] = stacks.get(i).clone();
+        }
+        return out;
     }
 
     // --- Bedrock/Java routing --------------------------------------------------------------
@@ -431,6 +441,35 @@ public final class DailyUi implements Listener {
             return;
         }
         screen.onSelect().accept(buttonIndex);
+    }
+
+    /**
+     * Cancels a drag that touches any slot of a tracked menu. Clicks are cancelled above, but a
+     * drag is its own event: without this, dragging a cursor stack across the menu's slots puts
+     * real items into the menu, and they are lost when it closes.
+     */
+    @EventHandler
+    public void onInventoryDrag(InventoryDragEvent event) {
+        if (!(event.getWhoClicked() instanceof Player player)) {
+            return;
+        }
+        OpenScreen screen = openScreens.get(player.getUniqueId());
+        if (screen == null || !screen.inventory().equals(event.getView().getTopInventory())) {
+            return;
+        }
+        if (touchesTop(event.getRawSlots(), screen.inventory().getSize())) {
+            event.setCancelled(true);
+        }
+    }
+
+    /** Whether any raw slot of a drag falls in the top inventory (raw slots {@code 0..topSize-1}). */
+    static boolean touchesTop(java.util.Set<Integer> rawSlots, int topSize) {
+        for (int raw : rawSlots) {
+            if (raw >= 0 && raw < topSize) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @EventHandler

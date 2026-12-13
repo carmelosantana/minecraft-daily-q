@@ -50,5 +50,6 @@ messages:
 
 # Persistence. SQLite, matching Farmers Market's driver and busy-timeout conventions.
 storage:
-  db-file: 'daily-q.db'
+  db-file: 'daily-q.db'    # relative to the plugin folder; absolute paths and '..' escapes fall back to 'daily-q.db'
   busy-timeout-ms: 5000
+  progress-flush-ticks: 20 # how often buffered task progress is saved, in ticks (1-1200); also saved on quit/stop

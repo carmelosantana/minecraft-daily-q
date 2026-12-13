@@ -9,7 +9,9 @@
  */
 package org.xpfarm.dailyq.storage;
 
+import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.SQLException;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
@@ -33,6 +35,19 @@ import java.util.concurrent.CompletableFuture;
  */
 public final class MailboxDao {
 
+    /** {@code claimed} value: waiting for a claim. */
+    static final int UNCLAIMED = 0;
+    /** {@code claimed} value: delivered. */
+    static final int CLAIMED = 1;
+    /**
+     * {@code claimed} value: reserved by an in-flight claim. A reserved row is invisible to
+     * {@link #listUnclaimed} and to every other claim, so two claims can never deliver it twice;
+     * it leaves this state only when the claim reports delivered ({@link #CLAIMED}) or definitely
+     * not delivered ({@link #UNCLAIMED}). A row still reserved at startup has an unknown outcome
+     * (the server stopped hard mid-claim) and is left for an admin; see {@link #countReserved}.
+     */
+    static final int RESERVED = 2;
+
     private final Database database;
     private final DatabaseExecutor executor;
 
@@ -52,23 +67,29 @@ public final class MailboxDao {
     public CompletableFuture<Long> insert(UUID player, String reward, long createdDay) {
         Objects.requireNonNull(player, "player");
         Objects.requireNonNull(reward, "reward");
-        return executor.submit(() -> {
-            String sql = """
-                    INSERT INTO mailbox (player_uuid, reward, created_day, claimed)
-                    VALUES (?, ?, ?, 0)
-                    """;
-            try (PreparedStatement ps =
-                    database.connection().prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
-                ps.setString(1, player.toString());
-                ps.setString(2, reward);
-                ps.setLong(3, createdDay);
-                ps.executeUpdate();
-                try (ResultSet keys = ps.getGeneratedKeys()) {
-                    keys.next();
-                    return keys.getLong(1);
-                }
+        return executor.submit(() -> insertRow(database.connection(), player, reward, createdDay));
+    }
+
+    /**
+     * Inserts one unclaimed row on {@code connection}, for callers that are already on the
+     * executor thread and need the insert inside their own transaction.
+     */
+    static long insertRow(Connection connection, UUID player, String reward, long createdDay)
+            throws SQLException {
+        String sql = """
+                INSERT INTO mailbox (player_uuid, reward, created_day, claimed)
+                VALUES (?, ?, ?, 0)
+                """;
+        try (PreparedStatement ps = connection.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
+            ps.setString(1, player.toString());
+            ps.setString(2, reward);
+            ps.setLong(3, createdDay);
+            ps.executeUpdate();
+            try (ResultSet keys = ps.getGeneratedKeys()) {
+                keys.next();
+                return keys.getLong(1);
             }
-        });
+        }
     }
 
     /**
@@ -113,6 +134,95 @@ public final class MailboxDao {
                 ps.executeUpdate();
             }
             return null;
+        });
+    }
+
+    /**
+     * Atomically reserves every unclaimed row for {@code player} for one claim attempt and
+     * returns them. Runs as one task on the single DB thread, so a second claim queued behind it
+     * sees none of these rows.
+     *
+     * @param player the player claiming
+     * @return a future completing with the rows now reserved for this caller
+     */
+    public CompletableFuture<List<MailboxRow>> reserveUnclaimed(UUID player) {
+        Objects.requireNonNull(player, "player");
+        return executor.submit(() -> database.inTransaction(connection -> {
+            List<MailboxRow> rows = new ArrayList<>();
+            try (PreparedStatement ps = connection.prepareStatement("""
+                    SELECT id, reward, created_day FROM mailbox
+                    WHERE player_uuid = ? AND claimed = 0
+                    """)) {
+                ps.setString(1, player.toString());
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        rows.add(new MailboxRow(rs.getLong("id"), rs.getString("reward"), rs.getLong("created_day")));
+                    }
+                }
+            }
+            List<MailboxRow> reserved = new ArrayList<>(rows.size());
+            try (PreparedStatement ps = connection.prepareStatement(
+                    "UPDATE mailbox SET claimed = " + RESERVED + " WHERE id = ? AND claimed = " + UNCLAIMED)) {
+                for (MailboxRow row : rows) {
+                    ps.setLong(1, row.id());
+                    if (ps.executeUpdate() == 1) {
+                        reserved.add(row);
+                    }
+                }
+            }
+            return reserved;
+        }));
+    }
+
+    /**
+     * Settles reserved rows: {@code delivered} become claimed, {@code released} go back to
+     * unclaimed. Rows not in either list stay reserved. Only rows currently reserved change.
+     *
+     * @param delivered rows whose reward reached the player
+     * @param released  rows whose reward definitely did not
+     * @return a future completing once both updates commit
+     */
+    public CompletableFuture<Void> settle(List<Long> delivered, List<Long> released) {
+        List<Long> done = List.copyOf(delivered);
+        List<Long> back = List.copyOf(released);
+        if (done.isEmpty() && back.isEmpty()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return executor.submit(() -> database.inTransaction(connection -> {
+            setFromReserved(connection, done, CLAIMED);
+            setFromReserved(connection, back, UNCLAIMED);
+            return null;
+        }));
+    }
+
+    private static void setFromReserved(Connection connection, List<Long> ids, int state) throws SQLException {
+        if (ids.isEmpty()) {
+            return;
+        }
+        try (PreparedStatement ps = connection.prepareStatement(
+                "UPDATE mailbox SET claimed = ? WHERE id = ? AND claimed = " + RESERVED)) {
+            for (long id : ids) {
+                ps.setInt(1, state);
+                ps.setLong(2, id);
+                ps.addBatch();
+            }
+            ps.executeBatch();
+        }
+    }
+
+    /**
+     * How many rows are still reserved. Called once at startup: any reserved row then was left by
+     * a hard stop mid-claim, so whether it was delivered is unknown and it is not re-offered.
+     *
+     * @return a future completing with the count
+     */
+    public CompletableFuture<Integer> countReserved() {
+        return executor.submit(() -> {
+            try (PreparedStatement ps = database.connection().prepareStatement(
+                    "SELECT COUNT(*) FROM mailbox WHERE claimed = " + RESERVED);
+                    ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getInt(1) : 0;
+            }
         });
     }
 }

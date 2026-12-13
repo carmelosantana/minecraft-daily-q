@@ -10,13 +10,17 @@
 package org.xpfarm.dailyq.mailbox;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.bukkit.Material;
 import org.bukkit.inventory.ItemStack;
 import org.junit.jupiter.api.AfterEach;
@@ -50,6 +54,7 @@ final class MailboxServiceTest {
     private DatabaseExecutor executor;
     private Database database;
     private MailboxService service;
+    private MailboxDao dao;
 
     @BeforeEach
     void setUp(@TempDir Path tempDir) throws Exception {
@@ -57,7 +62,7 @@ final class MailboxServiceTest {
         Path tmpdir = tempDir.resolve("sqlite-tmp");
         database = Database.open(dbFile, tmpdir.toString(), 5_000);
         executor = new DatabaseExecutor();
-        MailboxDao dao = new MailboxDao(database, executor);
+        dao = new MailboxDao(database, executor);
         service = new MailboxService(dao);
     }
 
@@ -93,7 +98,7 @@ final class MailboxServiceTest {
         service.grant(player, reward, 100L).get(AWAIT_SECONDS, TimeUnit.SECONDS);
 
         ClaimResult result =
-                service.claim(player, stacks -> List.<ItemStack>of()).get(AWAIT_SECONDS, TimeUnit.SECONDS);
+                service.claim(player, stacks -> List.<ItemStack>of(), Runnable::run).get(AWAIT_SECONDS, TimeUnit.SECONDS);
 
         assertEquals(2, result.claimedCount());
         assertEquals(0, result.remainingCount());
@@ -108,7 +113,7 @@ final class MailboxServiceTest {
         service.grant(player, reward, 100L).get(AWAIT_SECONDS, TimeUnit.SECONDS);
 
         ClaimResult result =
-                service.claim(player, stacks -> rejected()).get(AWAIT_SECONDS, TimeUnit.SECONDS);
+                service.claim(player, stacks -> rejected(), Runnable::run).get(AWAIT_SECONDS, TimeUnit.SECONDS);
 
         assertEquals(0, result.claimedCount());
         assertEquals(2, result.remainingCount());
@@ -130,11 +135,102 @@ final class MailboxServiceTest {
                                     callCount[0]++;
                                     // Reject only the first call this claim() makes; accept the rest.
                                     return callCount[0] == 1 ? rejected() : List.<ItemStack>of();
-                                })
+                                },
+                                Runnable::run)
                         .get(AWAIT_SECONDS, TimeUnit.SECONDS);
 
         assertEquals(1, result.claimedCount());
         assertEquals(1, result.remainingCount());
         assertEquals(1, service.pending(player).get(AWAIT_SECONDS, TimeUnit.SECONDS).size());
+    }
+
+    /**
+     * Two claims in flight at once (a double click, or a reconnect) must not both deliver the same
+     * rows: the first reserves them, so the second finds nothing.
+     */
+    @Test
+    void aSecondClaimWhileTheFirstIsInFlightDeliversNothingTwice() throws Exception {
+        UUID player = UUID.randomUUID();
+        ItemReward reward = ItemReward.of(List.of());
+        service.grant(player, reward, 100L).get(AWAIT_SECONDS, TimeUnit.SECONDS);
+        service.grant(player, reward, 100L).get(AWAIT_SECONDS, TimeUnit.SECONDS);
+
+        java.util.concurrent.BlockingQueue<Runnable> mainQueue = new java.util.concurrent.LinkedBlockingQueue<>();
+        AtomicInteger deposits = new AtomicInteger();
+        var first = service.claim(player, stacks -> {
+            deposits.incrementAndGet();
+            return List.<ItemStack>of();
+        }, mainQueue::add);
+        // Wait until the first claim has reserved and handed its deposit to the "main thread".
+        Runnable firstDeposit = mainQueue.poll(AWAIT_SECONDS, TimeUnit.SECONDS);
+        assertTrue(firstDeposit != null, "first claim never reached its deposit step");
+
+        ClaimResult second = service.claim(player, stacks -> {
+            deposits.incrementAndGet();
+            return List.<ItemStack>of();
+        }, Runnable::run).get(AWAIT_SECONDS, TimeUnit.SECONDS);
+        assertEquals(0, second.claimedCount());
+        assertTrue(service.pending(player).get(AWAIT_SECONDS, TimeUnit.SECONDS).isEmpty(),
+                "reserved rows must not show as pending to anyone else");
+
+        firstDeposit.run();
+        ClaimResult firstResult = first.get(AWAIT_SECONDS, TimeUnit.SECONDS);
+        assertEquals(2, firstResult.claimedCount());
+        assertEquals(2, deposits.get(), "each row is deposited exactly once");
+    }
+
+    @Test
+    void aRefusedMainThreadReleasesTheRowsBecauseNothingWasDelivered() throws Exception {
+        UUID player = UUID.randomUUID();
+        service.grant(player, ItemReward.of(List.of()), 100L).get(AWAIT_SECONDS, TimeUnit.SECONDS);
+
+        var claim = service.claim(player, stacks -> List.<ItemStack>of(), task -> {
+            throw new RejectedExecutionException("stopping");
+        });
+
+        assertThrows(ExecutionException.class, () -> claim.get(AWAIT_SECONDS, TimeUnit.SECONDS));
+        assertEquals(1, service.pending(player).get(AWAIT_SECONDS, TimeUnit.SECONDS).size());
+    }
+
+    /**
+     * A deposit accepted by the scheduler but dropped at shutdown never ran, so
+     * releaseUndelivered puts its rows back; and if the dropped task somehow runs afterwards it
+     * must not deliver them.
+     */
+    @Test
+    void releaseUndeliveredReturnsRowsWhoseDepositNeverRanAndBlocksALateDeposit() throws Exception {
+        UUID player = UUID.randomUUID();
+        service.grant(player, ItemReward.of(List.of()), 100L).get(AWAIT_SECONDS, TimeUnit.SECONDS);
+        java.util.concurrent.BlockingQueue<Runnable> mainQueue = new java.util.concurrent.LinkedBlockingQueue<>();
+        AtomicInteger deposits = new AtomicInteger();
+        var claim = service.claim(player, stacks -> {
+            deposits.incrementAndGet();
+            return List.<ItemStack>of();
+        }, mainQueue::add);
+        Runnable dropped = mainQueue.poll(AWAIT_SECONDS, TimeUnit.SECONDS);
+        assertTrue(dropped != null);
+
+        service.releaseUndelivered().get(AWAIT_SECONDS, TimeUnit.SECONDS);
+        assertEquals(1, service.pending(player).get(AWAIT_SECONDS, TimeUnit.SECONDS).size());
+
+        dropped.run();
+        assertEquals(0, claim.get(AWAIT_SECONDS, TimeUnit.SECONDS).claimedCount());
+        assertEquals(0, deposits.get());
+        assertEquals(1, service.pending(player).get(AWAIT_SECONDS, TimeUnit.SECONDS).size());
+    }
+
+    /** A deposit that throws has an unknown outcome: its row is neither claimed nor re-offered. */
+    @Test
+    void aDepositWithAnUnknownOutcomeLeavesTheRowReservedNotPending() throws Exception {
+        UUID player = UUID.randomUUID();
+        service.grant(player, ItemReward.of(List.of()), 100L).get(AWAIT_SECONDS, TimeUnit.SECONDS);
+
+        ClaimResult result = service.claim(player, stacks -> {
+            throw new IllegalStateException("inventory blew up mid-add");
+        }, Runnable::run).get(AWAIT_SECONDS, TimeUnit.SECONDS);
+
+        assertEquals(0, result.claimedCount());
+        assertTrue(service.pending(player).get(AWAIT_SECONDS, TimeUnit.SECONDS).isEmpty());
+        assertEquals(1, dao.countReserved().get(AWAIT_SECONDS, TimeUnit.SECONDS));
     }
 }

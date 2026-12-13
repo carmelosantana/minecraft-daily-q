@@ -37,6 +37,7 @@ import org.xpfarm.dailyq.storage.TaskProgressDao;
 import org.xpfarm.dailyq.streak.LoginCalendar;
 import org.xpfarm.dailyq.streak.StreakService;
 import org.xpfarm.dailyq.task.DailyRotation;
+import org.xpfarm.dailyq.task.ProgressBuffer;
 import org.xpfarm.dailyq.task.TaskDefinition;
 import org.xpfarm.dailyq.time.DayClock;
 import org.xpfarm.dailyq.ui.DailyUi;
@@ -60,6 +61,7 @@ public final class DailyQPlugin extends JavaPlugin {
     private PlayerStateDao stateDao;
     private TaskProgressDao progressDao;
     private MailboxService mailbox;
+    private final ProgressBuffer progressBuffer = new ProgressBuffer();
     private Optional<FloodgateBridge> bridge = Optional.empty();
 
     // Config-derived; rebuilt by reloadRuntime.
@@ -69,6 +71,7 @@ public final class DailyQPlugin extends JavaPlugin {
     private volatile StreakService streak;
     private volatile LoginCalendar calendar;
     private volatile DailyUi ui;
+    private TaskProgressListener progressListener;
 
     @Override
     public void onEnable() {
@@ -110,6 +113,14 @@ public final class DailyQPlugin extends JavaPlugin {
     @Override
     public void onDisable() {
         HandlerList.unregisterAll(this);
+        // Both queue their final writes before the executor drains below.
+        if (progressListener != null) {
+            progressListener.shutdown();
+            progressListener = null;
+        }
+        if (mailbox != null) {
+            mailbox.releaseUndelivered();
+        }
         if (dbExecutor != null) {
             dbExecutor.close();
         }
@@ -125,7 +136,9 @@ public final class DailyQPlugin extends JavaPlugin {
     private void openStorage(DailyQConfig parsed) throws IOException, SQLException {
         Path dataFolder = getDataFolder().toPath();
         Files.createDirectories(dataFolder);
-        Path dbFile = dataFolder.resolve(parsed.storage().dbFile());
+        Path dbFile = ConfigParser.resolveDbFile(dataFolder, parsed.storage().dbFile(),
+                line -> getLogger().warning("DailyQ: " + line));
+        Files.createDirectories(dbFile.getParent());
         Path sqliteTmpdir = dataFolder.resolve("sqlite-tmp");
         this.database = Database.open(dbFile, sqliteTmpdir.toString(), parsed.storage().busyTimeoutMs());
         this.dbExecutor = new DatabaseExecutor();
@@ -133,6 +146,14 @@ public final class DailyQPlugin extends JavaPlugin {
         this.progressDao = new TaskProgressDao(database, dbExecutor);
         MailboxDao mailboxDao = new MailboxDao(database, dbExecutor);
         this.mailbox = new MailboxService(mailboxDao);
+        mailboxDao.countReserved().thenAccept(reserved -> {
+            if (reserved > 0) {
+                getLogger().warning("DailyQ: " + reserved + " mailbox reward(s) were mid-claim when the server "
+                        + "last stopped hard, so whether they were delivered is unknown. They are not re-offered. "
+                        + "To re-offer after checking, run on the database: UPDATE mailbox SET claimed = 0 "
+                        + "WHERE claimed = 2");
+            }
+        });
     }
 
     /**
@@ -153,16 +174,20 @@ public final class DailyQPlugin extends JavaPlugin {
                 parsed.streak().forgivenessMisses(), parsed.streak().makeUpEnabled(), calendarLength);
 
         HandlerList.unregisterAll(this);
-        this.ui = new DailyUi(this, bridge, mailbox, rotation, progressDao, stateDao, dayClock);
+        if (progressListener != null) {
+            // Flush under the old rotation the buffered progress was earned under.
+            progressListener.shutdown();
+        }
+        this.ui = new DailyUi(this, bridge, mailbox, rotation, progressDao, stateDao, dayClock, progressBuffer);
         getServer().getPluginManager().registerEvents(ui, this);
         getServer().getPluginManager().registerEvents(
-                new JoinListener(this, stateDao, progressDao, mailbox, rotation, streak, calendar, dayClock,
+                new JoinListener(this, stateDao, progressDao, rotation, streak, calendar, dayClock,
                         parsed.messages().todayCard()),
                 this);
-        getServer().getPluginManager().registerEvents(
-                new TaskProgressListener(this, rotation, progressDao, mailbox, dayClock,
-                        parsed.tasks().completionBonus()),
-                this);
+        this.progressListener = new TaskProgressListener(this, rotation, progressDao, dbExecutor, progressBuffer,
+                dayClock, parsed.tasks().completionBonus(), parsed.storage().progressFlushTicks());
+        getServer().getPluginManager().registerEvents(progressListener, this);
+        progressListener.start();
     }
 
     /**

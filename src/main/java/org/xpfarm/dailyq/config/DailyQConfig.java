@@ -78,7 +78,14 @@ public record DailyQConfig(
     public record MessagesConfig(boolean todayCard, boolean toast) {
     }
 
-    /** SQLite persistence settings. */
-    public record StorageConfig(String dbFile, int busyTimeoutMs) {
+    /**
+     * SQLite persistence settings.
+     *
+     * @param dbFile             the database file, relative to the plugin data folder; resolved
+     *                           and contained by {@link ConfigParser#resolveDbFile}
+     * @param busyTimeoutMs      {@code PRAGMA busy_timeout}
+     * @param progressFlushTicks how often buffered task progress is written, in ticks
+     */
+    public record StorageConfig(String dbFile, int busyTimeoutMs, int progressFlushTicks) {
     }
 }

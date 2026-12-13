@@ -43,6 +43,21 @@ to everyone.
 | `dailyq.use` | everyone | Opening DailyQ and using its player commands |
 | `dailyq.admin` | op | The `/daily admin ...` subcommands |
 
+## Storage settings
+
+The `storage` section of `config.yml`:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `db-file` | `daily-q.db` | SQLite file, relative to `plugins/DailyQ/`. Absolute paths and `..` that leave the folder are refused with a warning, and the default is used. |
+| `busy-timeout-ms` | `5000` | SQLite busy timeout. |
+| `progress-flush-ticks` | `20` | How often buffered task progress is saved (1..1200 ticks). Progress is also saved when a player quits and when the plugin stops or reloads. |
+
+If the server stops hard in the middle of a mailbox claim, the rewards being claimed are left
+marked as reserved (`claimed = 2`) and are not offered again, because nobody can tell whether
+they reached the player. DailyQ logs a count at startup; after checking, an admin can re-offer
+them with `UPDATE mailbox SET claimed = 0 WHERE claimed = 2`.
+
 ## Building
 
 Requires Java 25.

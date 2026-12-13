@@ -11,6 +11,7 @@ package org.xpfarm.dailyq.storage;
 
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -95,5 +96,67 @@ public final class PlayerStateDao {
             }
             return null;
         });
+    }
+
+    /**
+     * Advances a player's streak and grants its rewards as one transaction, but only if the
+     * stored state still equals {@code expected} -- the snapshot the streak decision was made
+     * from. Two joins racing on the same snapshot (a disconnect and reconnect while the first
+     * read was still queued) therefore grant once: the second finds the state already moved and
+     * changes nothing.
+     *
+     * <p>When {@code expected} came from a missing row, the insert itself is the guard: a
+     * concurrent insert makes this one hit the conflict branch, whose snapshot check then fails.
+     *
+     * @param expected the state the caller read and decided from
+     * @param updated  the state to store
+     * @param rewards  codec-encoded rewards to put in the mailbox, inserted only if the state moved
+     * @param day      the server day the rewards are created on
+     * @return a future completing with {@code true} if the state moved and the rewards were
+     *         granted, {@code false} if the state had already changed and nothing was written
+     */
+    public CompletableFuture<Boolean> awardIfUnchanged(
+            PlayerState expected, PlayerState updated, List<String> rewards, long day) {
+        Objects.requireNonNull(expected, "expected");
+        Objects.requireNonNull(updated, "updated");
+        if (!expected.player().equals(updated.player())) {
+            throw new IllegalArgumentException("expected and updated must be the same player");
+        }
+        List<String> grants = List.copyOf(rewards);
+        return executor.submit(() -> database.inTransaction(connection -> {
+            String sql = """
+                    INSERT INTO player_state (player_uuid, streak, last_login_day, make_up_used, last_claim_day)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(player_uuid) DO UPDATE SET
+                        streak = excluded.streak,
+                        last_login_day = excluded.last_login_day,
+                        make_up_used = excluded.make_up_used,
+                        last_claim_day = excluded.last_claim_day
+                    WHERE COALESCE(player_state.streak, 0) = ?
+                      AND COALESCE(player_state.last_login_day, 0) = ?
+                      AND COALESCE(player_state.make_up_used, 0) = ?
+                      AND COALESCE(player_state.last_claim_day, 0) = ?
+                    """;
+            int changed;
+            try (PreparedStatement ps = connection.prepareStatement(sql)) {
+                ps.setString(1, updated.player().toString());
+                ps.setInt(2, updated.streak());
+                ps.setLong(3, updated.lastLoginDay());
+                ps.setInt(4, updated.makeUpUsed() ? 1 : 0);
+                ps.setLong(5, updated.lastClaimDay());
+                ps.setInt(6, expected.streak());
+                ps.setLong(7, expected.lastLoginDay());
+                ps.setInt(8, expected.makeUpUsed() ? 1 : 0);
+                ps.setLong(9, expected.lastClaimDay());
+                changed = ps.executeUpdate();
+            }
+            if (changed != 1) {
+                return false;
+            }
+            for (String reward : grants) {
+                MailboxDao.insertRow(connection, updated.player(), reward, day);
+            }
+            return true;
+        }));
     }
 }

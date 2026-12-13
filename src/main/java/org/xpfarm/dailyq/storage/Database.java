@@ -139,6 +139,38 @@ public final class Database implements AutoCloseable {
         return connection;
     }
 
+    /** A unit of SQL work run inside {@link #inTransaction}. */
+    @FunctionalInterface
+    public interface SqlWork<T> {
+        T run(Connection connection) throws SQLException;
+    }
+
+    /**
+     * Runs {@code work} as one SQLite transaction: commits if it returns, rolls back if it throws,
+     * and restores auto-commit either way. Call only from the {@link DatabaseExecutor} thread.
+     *
+     * @param work the statements to run atomically
+     * @return whatever {@code work} returned
+     * @throws SQLException whatever {@code work} threw (after the rollback), or a commit failure
+     */
+    public <T> T inTransaction(SqlWork<T> work) throws SQLException {
+        connection.setAutoCommit(false);
+        try {
+            T result = work.run(connection);
+            connection.commit();
+            return result;
+        } catch (SQLException | RuntimeException e) {
+            try {
+                connection.rollback();
+            } catch (SQLException rollbackFailure) {
+                e.addSuppressed(rollbackFailure);
+            }
+            throw e;
+        } finally {
+            connection.setAutoCommit(true);
+        }
+    }
+
     @Override
     public void close() throws SQLException {
         connection.close();

@@ -9,6 +9,8 @@
  */
 package org.xpfarm.dailyq.config;
 
+import java.nio.file.InvalidPathException;
+import java.nio.file.Path;
 import java.time.DateTimeException;
 import java.time.ZoneId;
 import java.util.ArrayList;
@@ -17,6 +19,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 import org.bukkit.Material;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.entity.EntityType;
@@ -57,6 +60,15 @@ public final class ConfigParser {
     private static final String ANY_TARGET = "ANY";
 
     private static final String SERVER_TIMEZONE = "server";
+
+    /** The database file used when {@code storage.db-file} is refused by {@link #resolveDbFile}. */
+    public static final String DEFAULT_DB_FILE = "daily-q.db";
+
+    /** {@code storage.progress-flush-ticks} when absent: one second. */
+    public static final int DEFAULT_PROGRESS_FLUSH_TICKS = 20;
+
+    /** Upper bound for {@code storage.progress-flush-ticks}: one minute. */
+    static final int MAX_PROGRESS_FLUSH_TICKS = 1_200;
 
     private ConfigParser() {
     }
@@ -245,7 +257,50 @@ public final class ConfigParser {
             throw new ConfigException(
                     "storage.busy-timeout-ms must be >= 0, was: " + busyTimeoutMs);
         }
-        return new StorageConfig(dbFile, busyTimeoutMs);
+        int flushTicks = section.getInt("progress-flush-ticks", DEFAULT_PROGRESS_FLUSH_TICKS);
+        if (flushTicks < 1 || flushTicks > MAX_PROGRESS_FLUSH_TICKS) {
+            throw new ConfigException("storage.progress-flush-ticks must be 1.." + MAX_PROGRESS_FLUSH_TICKS
+                    + ", was: " + flushTicks);
+        }
+        return new StorageConfig(dbFile, busyTimeoutMs, flushTicks);
+    }
+
+    /**
+     * Resolves {@code storage.db-file} inside {@code dataFolder}. The value must be a relative path
+     * that stays inside the data folder after normalisation; an absolute path, a {@code ..} that
+     * climbs out, or an unparseable path is refused with a warning through {@code warn} and the
+     * default {@value #DEFAULT_DB_FILE} is used instead, so a config typo can never point the
+     * plugin's database at an arbitrary file on the host.
+     *
+     * @param dataFolder the plugin data folder
+     * @param configured the raw {@code storage.db-file} value
+     * @param warn       receives one human-readable line when the value is refused
+     * @return the absolute, normalised database path, always inside {@code dataFolder}
+     */
+    public static Path resolveDbFile(Path dataFolder, String configured, Consumer<String> warn) {
+        Path base = dataFolder.toAbsolutePath().normalize();
+        Path fallback = base.resolve(DEFAULT_DB_FILE);
+        String value = configured == null ? "" : configured.trim();
+        Path raw;
+        try {
+            raw = Path.of(value);
+        } catch (InvalidPathException e) {
+            warn.accept("storage.db-file '" + configured + "' is not a valid path; using '" + DEFAULT_DB_FILE + "'.");
+            return fallback;
+        }
+        if (value.isEmpty() || raw.isAbsolute() || value.startsWith("/") || value.startsWith("\\")
+                || raw.getRoot() != null) {
+            warn.accept("storage.db-file '" + configured + "' must be a path relative to the plugin folder; using '"
+                    + DEFAULT_DB_FILE + "'.");
+            return fallback;
+        }
+        Path resolved = base.resolve(raw).normalize();
+        if (!resolved.startsWith(base) || resolved.equals(base)) {
+            warn.accept("storage.db-file '" + configured + "' points outside the plugin folder; using '"
+                    + DEFAULT_DB_FILE + "'.");
+            return fallback;
+        }
+        return resolved;
     }
 
     // -- shared item-list parsing ------------------------------------------------------------

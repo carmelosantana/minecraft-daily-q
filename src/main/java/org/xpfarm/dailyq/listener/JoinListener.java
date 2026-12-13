@@ -23,8 +23,8 @@ import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.plugin.Plugin;
 import org.xpfarm.dailyq.event.DailyStreakClaimedEvent;
-import org.xpfarm.dailyq.mailbox.MailboxService;
 import org.xpfarm.dailyq.reward.ItemReward;
+import org.xpfarm.dailyq.reward.RewardCodec;
 import org.xpfarm.dailyq.storage.PlayerState;
 import org.xpfarm.dailyq.storage.PlayerStateDao;
 import org.xpfarm.dailyq.storage.TaskProgressDao;
@@ -41,7 +41,8 @@ import org.xpfarm.dailyq.ui.TodayMessage;
  *
  * <p>The streak decision is pure ({@link StreakService#computeOnJoin}); this listener only wires it
  * to persistence and Bukkit. On a claimable login it grants that day's {@link LoginCalendar} reward
- * to the mailbox, persists the advanced {@link PlayerState}, and fires {@link
+ * to the mailbox and persists the advanced {@link PlayerState} in one conditional transaction, and
+ * fires {@link
  * DailyStreakClaimedEvent} — the framework seam for later phases. All DB work goes through the async
  * DAOs off the main thread; every Bukkit touch (firing the event, sending the card) is marshalled
  * back onto the main thread via the scheduler, because DAO futures complete on the DB writer thread.
@@ -51,7 +52,6 @@ public final class JoinListener implements Listener {
     private final Plugin plugin;
     private final PlayerStateDao stateDao;
     private final TaskProgressDao progressDao;
-    private final MailboxService mailbox;
     private final DailyRotation rotation;
     private final StreakService streak;
     private final LoginCalendar calendar;
@@ -59,13 +59,12 @@ public final class JoinListener implements Listener {
     private final boolean todayCard;
 
     public JoinListener(
-            Plugin plugin, PlayerStateDao stateDao, TaskProgressDao progressDao, MailboxService mailbox,
+            Plugin plugin, PlayerStateDao stateDao, TaskProgressDao progressDao,
             DailyRotation rotation, StreakService streak, LoginCalendar calendar, DayClock dayClock,
             boolean todayCard) {
         this.plugin = Objects.requireNonNull(plugin, "plugin");
         this.stateDao = Objects.requireNonNull(stateDao, "stateDao");
         this.progressDao = Objects.requireNonNull(progressDao, "progressDao");
-        this.mailbox = Objects.requireNonNull(mailbox, "mailbox");
         this.rotation = Objects.requireNonNull(rotation, "rotation");
         this.streak = Objects.requireNonNull(streak, "streak");
         this.calendar = Objects.requireNonNull(calendar, "calendar");
@@ -95,8 +94,11 @@ public final class JoinListener implements Listener {
     }
 
     /**
-     * Grants the calendar reward to the mailbox, advances and persists the player's streak state,
-     * fires {@link DailyStreakClaimedEvent}, then (if enabled) shows the today card.
+     * Grants the calendar reward (and, on a make-up day, the catch-up reward) and advances the
+     * player's streak state in one transaction that only applies if the stored state is still the
+     * snapshot this decision was made from ({@link PlayerStateDao#awardIfUnchanged}). A second join
+     * racing on the same snapshot grants nothing. On success, fires {@link DailyStreakClaimedEvent}
+     * and (if enabled) shows the today card.
      */
     private void awardStreak(Player player, PlayerState state, StreakOutcome outcome, long today) {
         UUID id = player.getUniqueId();
@@ -105,21 +107,28 @@ public final class JoinListener implements Listener {
         PlayerState updated = new PlayerState(
                 id, outcome.newStreak(), today, makeUpUsed, today);
 
-        CompletableFuture<Void> grants = mailbox.grant(id, reward, today);
+        List<String> rewards = new ArrayList<>(2);
+        rewards.add(RewardCodec.encode(reward));
         if (outcome.makeUpAvailable()) {
             // One-time retroactive make-up day: a separate catch-up reward for the day that was
             // forgiven, granted alongside today's streak reward. makeUpUsed above ensures this can
             // only ever fire once per streak (until the streak breaks/resets).
-            grants = grants.thenCompose(v -> mailbox.grant(id, calendar.rewardForStreak(outcome.newStreak()), today));
+            rewards.add(RewardCodec.encode(calendar.rewardForStreak(outcome.newStreak())));
         }
 
-        grants.thenCompose(v -> stateDao.put(updated))
-                .thenRun(() -> runMain(() -> {
-                    Bukkit.getPluginManager().callEvent(new DailyStreakClaimedEvent(id, outcome.newStreak()));
-                    if (todayCard) {
-                        renderCard(player, outcome, today);
+        stateDao.awardIfUnchanged(state, updated, rewards, today)
+                .thenAccept(granted -> {
+                    if (!granted) {
+                        // Another join already advanced this snapshot; it owns the reward.
+                        return;
                     }
-                }))
+                    runMain(() -> {
+                        Bukkit.getPluginManager().callEvent(new DailyStreakClaimedEvent(id, outcome.newStreak()));
+                        if (todayCard) {
+                            renderCard(player, outcome, today);
+                        }
+                    });
+                })
                 .exceptionally(ex -> {
                     plugin.getLogger().warning("DailyQ: failed to award streak for " + id + ": " + ex);
                     return null;
